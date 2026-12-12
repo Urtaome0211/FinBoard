@@ -38,7 +38,12 @@ from ..core.security import (
     verify_config,
 )
 from ..i18n import is_english, language, set_language as set_ui_language, t
-from .dialogs import AccountDialog, QuickEntryDialog, TransactionDialog
+from .dialogs import (
+    AccountDialog,
+    CommandPalette,
+    QuickEntryDialog,
+    TransactionDialog,
+)
 from .hotkeys import GlobalHotkey
 from .icons import app_icon
 from .localize import apply_locale, localize_widgets
@@ -329,7 +334,7 @@ class MainWindow(FluentWindow):
 
     def _build_titlebar_actions(self) -> None:
         self.search = SearchLineEdit(self)
-        self.search.setPlaceholderText(t("搜索交易…"))
+        self.search.setPlaceholderText(t("搜索交易…（Ctrl+K 命令面板）"))
         self.search.setFixedWidth(220)
         self.search.setFixedHeight(32)
         self.search.returnPressed.connect(self._apply_global_search)
@@ -388,6 +393,7 @@ class MainWindow(FluentWindow):
             ("Ctrl+Shift+N", self.copy_last_transaction),
             ("Ctrl+F", self._focus_search),
             ("Ctrl+Z", self.undo_last),
+            ("Ctrl+K", self.open_command_palette),
             ("Ctrl+,", lambda: self.navigate("settings")),
         ]
         if not self._hotkey_registered:
@@ -520,6 +526,49 @@ class MainWindow(FluentWindow):
             self._quote_thread = None
 
     # ------------------------------------------------------------------ dialogs
+    def open_command_palette(self) -> None:
+        palette = CommandPalette(self._command_actions(), self)
+        if palette.exec() and palette.chosen is not None:
+            palette.chosen()
+
+    def _command_actions(self) -> list[tuple[str, str, object]]:
+        actions: list[tuple[str, str, object]] = []
+        for key, label in NAV_ITEMS:
+            actions.append(
+                (
+                    t(label),
+                    t("跳转到{page}", page=t(label)),
+                    lambda k=key: self.navigate(k),
+                )
+            )
+        actions.append((t("设置"), t("打开设置"), lambda: self.navigate("settings")))
+        actions.append((t("记一笔"), t("新增一笔收入、支出或转账"), self.open_transaction))
+        actions.append((t("快速记账"), t("打开快速记账窗口"), self.open_quick_entry))
+        actions.append((t("创建数据库备份"), t("立即备份当前数据库"), self._command_backup))
+        actions.append((t("恢复演练"), t("校验备份可恢复，不改动真实数据"), self._command_drill))
+        return actions
+
+    def _command_backup(self) -> None:
+        try:
+            target = self.service.create_backup(keep=10)
+        except (OSError, ValueError) as exc:
+            self.notify(str(exc))
+            return
+        self.notify(t("备份已创建：{name}", name=target.name))
+
+    def _command_drill(self) -> None:
+        try:
+            info = self.service.recovery_drill()
+        except (OSError, ValueError) as exc:
+            self.notify(str(exc))
+            return
+        self.notify(
+            t(
+                "恢复演练通过，交易数：{count}",
+                count=info.get("transactions", 0),
+            )
+        )
+
     def open_transaction(self, transaction: Transaction | None = None) -> None:
         dialog = TransactionDialog(self.service, transaction, parent=self)
         localize_widgets(dialog)

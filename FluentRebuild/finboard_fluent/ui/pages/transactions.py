@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
 from ...core.models import TransactionFilter
 from ...i18n import category_display, t
 from ..dialogs import BulkEditDialog, MetadataDialog
+from ..dialogs.prompt import ask_text
 from ..models import KindBadgeDelegate, TransactionTableModel
 from ..widgets import (
     Card,
@@ -48,6 +50,7 @@ class TransactionsPage(Page):
         self.service = service
         self.window = window
         self._loading = False
+        self._saved_filters: list[dict] = []
 
         header = PageHeader("收支明细", "")
         export_button = ThemedButton(t("导出 CSV"), "secondary", "download")
@@ -98,6 +101,25 @@ class TransactionsPage(Page):
         self.reset_button.clicked.connect(self._reset_filters)
         filters.addWidget(self.reset_button)
         filter_card.body.addLayout(filters)
+
+        saved_row = QHBoxLayout()
+        saved_row.setSpacing(8)
+        saved_label = QLabel(t("已保存筛选"))
+        saved_label.setProperty("role", "faint")
+        saved_row.addWidget(saved_label)
+        self.saved_combo = ComboBox()
+        self.saved_combo.setMinimumWidth(180)
+        self.saved_combo.currentIndexChanged.connect(self._saved_changed)
+        saved_row.addWidget(self.saved_combo)
+        save_button = ThemedButton(t("保存筛选"), "ghost", "filter")
+        save_button.clicked.connect(self._save_filter)
+        saved_row.addWidget(save_button)
+        self.delete_filter_button = ThemedButton(t("删除"), "ghost", "trash")
+        self.delete_filter_button.clicked.connect(self._delete_filter)
+        self.delete_filter_button.setEnabled(False)
+        saved_row.addWidget(self.delete_filter_button)
+        saved_row.addStretch(1)
+        filter_card.body.addLayout(saved_row)
         self.body.addWidget(filter_card)
 
         self.stack = QStackedWidget()
@@ -189,6 +211,7 @@ class TransactionsPage(Page):
         self.search_timer.timeout.connect(self.reload)
 
         self._load_filter_options()
+        self._load_saved_filters()
         self.search.textChanged.connect(lambda _text: self.search_timer.start())
         self.month_combo.currentIndexChanged.connect(lambda _index: self.reload())
         self.kind_control.changed.connect(self._kind_changed)
@@ -291,9 +314,129 @@ class TransactionsPage(Page):
         self.kind_control.set_value(None)
         self.month_combo.setCurrentIndex(0)
         self.account_combo.setCurrentIndex(0)
+        self.saved_combo.blockSignals(True)
+        self.saved_combo.setCurrentIndex(0)
+        self.saved_combo.blockSignals(False)
+        self.delete_filter_button.setEnabled(False)
         self._load_categories()
         self._loading = False
         self.reload()
+
+    # ------------------------------------------------------------------ saved filters
+    _SAVED_FILTERS_KEY = "transactions:saved_filters"
+
+    def _load_saved_filters(self, select: str = "") -> None:
+        raw = self.service.view_state(self._SAVED_FILTERS_KEY)
+        saved: list[dict] = []
+        if raw:
+            try:
+                data = json.loads(raw)
+            except (TypeError, ValueError):
+                data = []
+            if isinstance(data, list):
+                saved = [
+                    item
+                    for item in data
+                    if isinstance(item, dict) and str(item.get("name", "")).strip()
+                ]
+        self._saved_filters = saved
+        self.saved_combo.blockSignals(True)
+        self.saved_combo.clear()
+        self.saved_combo.addItem(t("选择已保存的筛选…"), None)
+        chosen = 0
+        for index, item in enumerate(saved):
+            self.saved_combo.addItem(str(item["name"]), index)
+            if select and item["name"] == select:
+                chosen = index + 1
+        self.saved_combo.setCurrentIndex(chosen)
+        self.saved_combo.blockSignals(False)
+        self.delete_filter_button.setEnabled(chosen > 0)
+
+    def _persist_saved_filters(self) -> None:
+        self.service.set_view_state(
+            self._SAVED_FILTERS_KEY,
+            json.dumps(self._saved_filters, ensure_ascii=False),
+        )
+
+    def _saved_changed(self, index: int) -> None:
+        self.delete_filter_button.setEnabled(index > 0)
+        if self._loading or index <= 0 or index > len(self._saved_filters):
+            return
+        self._apply_saved_filter(self._saved_filters[index - 1])
+
+    def _apply_saved_filter(self, payload: dict) -> None:
+        self._loading = True
+        self.search.blockSignals(True)
+        self.search.setText(str(payload.get("search", "")))
+        self.search.blockSignals(False)
+        month = str(payload.get("month") or "")
+        if month:
+            self.month_combo.set_month(month)
+        else:
+            self.month_combo.setCurrentIndex(0)
+        self.kind_control.set_value(payload.get("kind"))
+        self._load_categories()
+        account_id = payload.get("account_id")
+        if account_id is not None:
+            account_index = self.account_combo.findData(account_id)
+            if account_index >= 0:
+                self.account_combo.setCurrentIndex(account_index)
+        else:
+            self.account_combo.setCurrentIndex(0)
+        category_id = payload.get("category_id")
+        if category_id is not None:
+            category_index = self.category_combo.findData(category_id)
+            if category_index >= 0:
+                self.category_combo.setCurrentIndex(category_index)
+        else:
+            self.category_combo.setCurrentIndex(0)
+        self._loading = False
+        self.reload()
+
+    def _save_filter(self) -> None:
+        current = self.saved_combo.currentData()
+        default = ""
+        if isinstance(current, int) and 0 <= current < len(self._saved_filters):
+            default = str(self._saved_filters[current]["name"])
+        name, accepted = ask_text(
+            self,
+            title=t("保存筛选"),
+            label=t("给这组筛选起个名字，之后可一键恢复"),
+            default=default,
+        )
+        if not accepted or not name:
+            return
+        payload = {
+            "name": name,
+            "month": self.month_combo.current_month(),
+            "kind": self.kind_control.value(),
+            "category_id": self.category_combo.currentData(),
+            "account_id": self.account_combo.currentData(),
+            "search": self.search.text().strip(),
+        }
+        for index, item in enumerate(self._saved_filters):
+            if item["name"] == name:
+                self._saved_filters[index] = payload
+                break
+        else:
+            self._saved_filters.append(payload)
+        self._persist_saved_filters()
+        self._load_saved_filters(name)
+
+    def _delete_filter(self) -> None:
+        index = self.saved_combo.currentData()
+        if not isinstance(index, int) or not 0 <= index < len(self._saved_filters):
+            return
+        name = self._saved_filters[index]["name"]
+        if not ConfirmDialog.confirm(
+            self,
+            t("删除筛选"),
+            t("确定删除“{name}”这组保存的筛选吗？", name=name),
+        ):
+            return
+        self._saved_filters.pop(index)
+        self._persist_saved_filters()
+        self._load_saved_filters()
 
     # ------------------------------------------------------------------
     def filters(self, *, limit: int = 500) -> TransactionFilter:

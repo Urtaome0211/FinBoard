@@ -18,6 +18,7 @@ from ...core.dates import month_label, month_of, shift_month, today
 from ...i18n import t
 from ...core.money import format_percentage
 from ..charts import CategoryBars
+from ..dialogs import PortfolioTargetsDialog
 from ..theme import colors
 from ..widgets import Card, Page, PageHeader, ThemedButton, ValueLabel
 from .components import StatCard
@@ -112,6 +113,24 @@ class InsightsPage(Page):
         self.benchmark_hint.setWordWrap(True)
         self.benchmark_card.body.addWidget(self.benchmark_hint)
         self.body.addWidget(self.benchmark_card)
+
+        self.rebalance_card = Card(padding=20, spacing=10)
+        targets_button = ThemedButton(t("设置目标"), "ghost", "target")
+        targets_button.clicked.connect(self._edit_targets)
+        self.rebalance_card.add_header(
+            "投资组合再平衡",
+            "按资产类别比较当前占比与目标占比，给出买卖建议",
+            targets_button,
+        )
+        self.rebalance_grid = QGridLayout()
+        self.rebalance_grid.setHorizontalSpacing(18)
+        self.rebalance_grid.setVerticalSpacing(8)
+        self.rebalance_card.body.addLayout(self.rebalance_grid)
+        self.rebalance_summary = QLabel("")
+        self.rebalance_summary.setProperty("role", "muted")
+        self.rebalance_summary.setWordWrap(True)
+        self.rebalance_card.body.addWidget(self.rebalance_summary)
+        self.body.addWidget(self.rebalance_card)
         self.body.addStretch(1)
 
     def refresh(self) -> None:
@@ -184,6 +203,76 @@ class InsightsPage(Page):
             breakdown[:6], total=sum(item.amount for item in breakdown)
         )
         self._refresh_benchmark()
+        self._refresh_rebalance()
+
+    def _edit_targets(self) -> None:
+        dialog = PortfolioTargetsDialog(self.service, self)
+        if dialog.exec():
+            self.refresh()
+
+    def _refresh_rebalance(self) -> None:
+        while self.rebalance_grid.count():
+            item = self.rebalance_grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        data = self.service.portfolio_rebalance()
+        rows = data.get("rows", [])
+        if not rows:
+            hint = QLabel(t("还没有持仓，记录买入后即可查看再平衡建议。"))
+            hint.setProperty("role", "muted")
+            hint.setWordWrap(True)
+            self.rebalance_grid.addWidget(hint, 0, 0, 1, 4)
+            self.rebalance_summary.setText("")
+            return
+        for column, title in enumerate(
+            (t("资产类别"), t("当前占比"), t("目标占比"), t("建议调整"))
+        ):
+            label = QLabel(title)
+            label.setProperty("role", "muted")
+            self.rebalance_grid.addWidget(label, 0, column)
+        has_targets = bool(data.get("has_targets"))
+        for index, row in enumerate(rows, start=1):
+            name = QLabel(str(row.get("asset_class") or t("未分类")))
+            current = QLabel(f"{int(row.get('current_bp', 0)) / 100:.1f}%")
+            target = QLabel(
+                f"{int(row.get('target_bp', 0)) / 100:.1f}%"
+                if has_targets
+                else "—"
+            )
+            delta = int(row.get("rebalance", 0))
+            if not has_targets:
+                advice = QLabel(t("设置目标后计算"))
+                advice.setProperty("role", "faint")
+            elif delta > 0:
+                advice = QLabel(
+                    t("买入 {amount}", amount=self.service.format(delta))
+                )
+                advice.setProperty("role", "expense")
+            elif delta < 0:
+                advice = QLabel(
+                    t("卖出 {amount}", amount=self.service.format(abs(delta)))
+                )
+                advice.setProperty("role", "income")
+            else:
+                advice = QLabel(t("保持"))
+                advice.setProperty("role", "faint")
+            for column, widget in enumerate((name, current, target, advice)):
+                self.rebalance_grid.addWidget(widget, index, column)
+        self.rebalance_grid.setColumnStretch(0, 2)
+        self.rebalance_summary.setText(
+            t(
+                "已实现收益 {realized} · 累计分红 {dividends}",
+                realized=self.service.format(int(data.get("realized", 0))),
+                dividends=self.service.format(int(data.get("dividends", 0))),
+            )
+            if not has_targets
+            else t(
+                "已实现收益 {realized} · 累计分红 {dividends} · 目标合计 {total}",
+                realized=self.service.format(int(data.get("realized", 0))),
+                dividends=self.service.format(int(data.get("dividends", 0))),
+                total="100.0%",
+            )
+        )
 
     def _refresh_benchmark(self) -> None:
         rate = self.service.portfolio_xirr()

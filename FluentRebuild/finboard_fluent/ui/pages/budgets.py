@@ -15,8 +15,10 @@ from PySide6.QtWidgets import (
 
 from ...core.dates import days_in_month, month_label, month_of, shift_month, today
 from ...core.models import BudgetLine
+from ...core.money import parse_signed_amount
 from ...i18n import category_display, t
 from ..dialogs import BudgetDialog
+from ..dialogs.prompt import ask_text
 from ..theme import colors, tone_for_ratio
 from ..widgets import (
     Badge,
@@ -136,6 +138,25 @@ class BudgetsPage(Page):
             self.stats.addWidget(card, 1)
         self.body.addLayout(self.stats)
 
+        self.annual_card = Card(padding=20, spacing=10)
+        set_annual = ThemedButton(t("设置年度预算"), "ghost", "target")
+        set_annual.clicked.connect(self._set_annual)
+        self.annual_card.add_header(
+            "年度预算",
+            "全年支出上限，按当前速度预测是否会超支",
+            set_annual,
+        )
+        self.annual_value = ValueLabel("—", tone="text", size=30, weight=700)
+        self.annual_card.body.addWidget(self.annual_value)
+        self.annual_bar = progress_bar(0)
+        self.annual_bar.setFixedHeight(8)
+        self.annual_card.body.addWidget(self.annual_bar)
+        self.annual_detail = QLabel("")
+        self.annual_detail.setProperty("role", "muted")
+        self.annual_detail.setWordWrap(True)
+        self.annual_card.body.addWidget(self.annual_detail)
+        self.body.addWidget(self.annual_card)
+
         self.hero = Card(padding=22, spacing=14)
         self.hero_body = QVBoxLayout()
         self.hero_body.setSpacing(12)
@@ -198,6 +219,58 @@ class BudgetsPage(Page):
         self._rebuild_stats(total)
         self._rebuild_list(categories)
         self._rebuild_alert(total, categories)
+        self._refresh_annual()
+
+    def _set_annual(self) -> None:
+        data = self.service.annual_budget(today().year)
+        current = int(data.get("budget", 0))
+        text, accepted = ask_text(
+            self,
+            title=t("设置年度预算"),
+            label=t("今年的支出上限（元）"),
+            default=f"{current / 100:.2f}" if current else "",
+        )
+        if not accepted:
+            return
+        try:
+            amount = parse_signed_amount(text) if text.strip() else 0
+            if amount < 0:
+                raise ValueError(t("金额不能为负数"))
+        except ValueError as exc:
+            ConfirmDialog.alert(self, t("金额格式不正确"), str(exc))
+            return
+        try:
+            self.service.set_annual_budget(today().year, amount)
+        except ValueError as exc:
+            ConfirmDialog.alert(self, t("无法保存年度预算"), str(exc))
+            return
+        self._refresh_annual()
+
+    def _refresh_annual(self) -> None:
+        data = self.service.annual_budget(today().year)
+        budget = int(data.get("budget", 0))
+        spent = int(data.get("spent", 0))
+        if budget <= 0:
+            self.annual_value.setText(t("未设置"))
+            self.annual_detail.setText(
+                t("设置全年支出上限后，这里会显示已用比例和全年预测。")
+            )
+            set_progress(self.annual_bar, 0)
+            return
+        ratio = float(data.get("ratio", 0))
+        projected = int(data.get("projected", 0))
+        self.annual_value.setText(
+            f"{self.service.format(spent)} / {self.service.format(budget)}"
+        )
+        detail = t(
+            "已用 {ratio:.1f}% · 按当前速度全年约 {projected}",
+            ratio=ratio * 100,
+            projected=self.service.format(projected),
+        )
+        if projected > budget:
+            detail += t(" · 预计超支 {amount}", amount=self.service.format(projected - budget))
+        self.annual_detail.setText(detail)
+        set_progress(self.annual_bar, ratio * 100)
 
     def _rebuild_hero(self, total: BudgetLine | None) -> None:
         clear_layout(self.hero_body)

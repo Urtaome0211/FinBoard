@@ -7,6 +7,7 @@ from datetime import date as date_cls
 from datetime import datetime, timedelta
 from pathlib import Path
 import json
+import mimetypes
 import shutil
 import uuid
 
@@ -717,6 +718,85 @@ class FinanceService(QObject):
     def set_benchmark_rate_bp(self, bp: int) -> None:
         self.repo.meta_set("invest:benchmark_bp", str(int(bp)))
         self.changed.emit()
+
+    def portfolio_targets(self) -> dict[str, int]:
+        raw = self.repo.meta_get("invest:targets", "")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        targets: dict[str, int] = {}
+        for name, value in data.items():
+            try:
+                bp = int(value)
+            except (TypeError, ValueError):
+                continue
+            name = str(name).strip()[:40]
+            if name and 0 <= bp <= 10_000:
+                targets[name] = bp
+        return targets
+
+    def set_portfolio_targets(self, targets: dict[str, int]) -> None:
+        clean: dict[str, int] = {}
+        for name, value in targets.items():
+            name = str(name).strip()[:40]
+            if not name:
+                continue
+            bp = int(value)
+            if bp < 0 or bp > 10_000:
+                raise ValueError("目标比例应在 0% 到 100% 之间")
+            clean[name] = bp
+        if sum(clean.values()) != 10_000:
+            raise ValueError("资产配置目标合计必须为 100%")
+        self.repo.meta_set(
+            "invest:targets", json.dumps(clean, ensure_ascii=False)
+        )
+        self.changed.emit()
+
+    def portfolio_rebalance(self) -> dict[str, object]:
+        """Market value by asset class, with target and rebalance amounts."""
+        holdings = self.repo.holdings()
+        markets: dict[str, int] = {}
+        realized = 0
+        dividends = 0
+        for holding in holdings:
+            name = (holding.asset_class or "未分类").strip()[:40] or "未分类"
+            markets[name] = markets.get(name, 0) + holding.market_value
+            realized += holding.realized_profit
+            dividends += holding.dividends
+        total = sum(markets.values())
+        targets = self.portfolio_targets()
+        rows: list[dict[str, object]] = []
+        for name in sorted(set(markets) | set(targets)):
+            market = markets.get(name, 0)
+            target_bp = targets.get(name, 0)
+            current_bp = round(market * 10_000 / total) if total else 0
+            target_amount = (total * target_bp + 5_000) // 10_000
+            rows.append(
+                {
+                    "asset_class": name,
+                    "market": market,
+                    "current_bp": current_bp,
+                    "target_bp": target_bp,
+                    "target_amount": target_amount,
+                    "rebalance": target_amount - market,
+                }
+            )
+        rows.sort(key=lambda row: (-int(row["market"]), str(row["asset_class"])))
+        return {
+            "total": total,
+            "rows": rows,
+            "realized": realized,
+            "dividends": dividends,
+            "targets": targets,
+            "has_targets": bool(targets),
+        }
+
+    # ------------------------------------------------------------- planned
     def planned_transactions(self, *, status: str | None = None):
         return self.repo.planned_transactions(status=status)
 
@@ -768,6 +848,51 @@ class FinanceService(QObject):
 
     def delete_budget(self, budget_id: int) -> None:
         self.repo.delete_budget(budget_id)
+        self.changed.emit()
+
+    def annual_budget(self, year: int) -> dict[str, object]:
+        """Return the annual limit, actual spend and a straight-line forecast."""
+        year = int(year)
+        if year < 2000 or year > 2100:
+            raise ValueError("年份无效")
+        raw = self.repo.meta_get(f"budget:annual:{year}", "")
+        try:
+            budget = max(0, int(raw)) if raw else 0
+        except ValueError:
+            budget = 0
+        months: list[dict[str, object]] = []
+        spent = 0
+        for month_number in range(1, 13):
+            month = f"{year}-{month_number:02d}"
+            expense = int(self.repo.month_stats(month).expense)
+            spent += expense
+            months.append({"month": month, "spent": expense})
+        current = date_cls.today()
+        if year < current.year:
+            elapsed = 12
+        elif year > current.year:
+            elapsed = 0
+        else:
+            elapsed = current.month
+        projected = round(spent / elapsed * 12) if elapsed else spent
+        return {
+            "year": year,
+            "budget": budget,
+            "spent": spent,
+            "remaining": budget - spent,
+            "ratio": (spent / budget) if budget else 0.0,
+            "projected": projected,
+            "months": months,
+        }
+
+    def set_annual_budget(self, year: int, amount: int) -> None:
+        year = int(year)
+        if year < 2000 or year > 2100:
+            raise ValueError("年份无效")
+        amount = int(amount)
+        if amount < 0:
+            raise ValueError("年度预算不能为负数")
+        self.repo.meta_set(f"budget:annual:{year}", str(amount))
         self.changed.emit()
 
     # --------------------------------------------------------------- holdings
@@ -977,7 +1102,7 @@ class FinanceService(QObject):
                 transaction_id,
                 filename=source.name[:255],
                 stored_name=stored_name,
-                mime_type="",
+                mime_type=mimetypes.guess_type(source.name)[0] or "",
                 size=target.stat().st_size,
             )
         except Exception:

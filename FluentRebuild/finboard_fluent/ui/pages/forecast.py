@@ -7,13 +7,16 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ...core.models import ForecastPoint, MonthStats
 from ...core.dates import short_month_label
+from ...core.money import parse_signed_amount
 from ...core.service import FinanceService
 from ...i18n import t
+from ..fluent_controls import LineEdit
 from ..widgets import (
     Card,
     ComboBox,
     Page,
     PageHeader,
+    ThemedButton,
     ValueLabel,
     clear_layout,
     divider,
@@ -107,6 +110,41 @@ class ForecastPage(Page):
         table_card.body.addLayout(self.rows_layout)
         self.body.addWidget(table_card)
 
+        scenario_card = Card(padding=20, spacing=10)
+        scenario_card.add_header(
+            t("情景模拟"),
+            t("假设每月多赚或多花一些，看看期末现金会怎么变"),
+        )
+        scenario_row = QHBoxLayout()
+        scenario_row.setSpacing(10)
+        for label, attr, default in (
+            (t("每月额外收入"), "extra_income", "0.00"),
+            (t("每月额外支出"), "extra_expense", "0.00"),
+            (t("一次性支出"), "one_time_expense", "0.00"),
+        ):
+            scenario_row.addWidget(QLabel(label))
+            field = LineEdit(default)
+            field.setFixedWidth(110)
+            setattr(self, attr, field)
+            scenario_row.addWidget(field)
+        apply_button = ThemedButton(t("应用情景"), "soft", "sparkles")
+        apply_button.clicked.connect(self._apply_scenario)
+        scenario_row.addWidget(apply_button)
+        clear_button = ThemedButton(t("清除"), "ghost")
+        clear_button.clicked.connect(self._clear_scenario)
+        scenario_row.addWidget(clear_button)
+        scenario_row.addStretch(1)
+        scenario_card.body.addLayout(scenario_row)
+        self.scenario_error = QLabel("")
+        self.scenario_error.setProperty("role", "danger")
+        self.scenario_error.setWordWrap(True)
+        self.scenario_error.hide()
+        scenario_card.body.addWidget(self.scenario_error)
+        self.scenario_status = QLabel(t("当前显示基准预测"))
+        self.scenario_status.setProperty("role", "faint")
+        scenario_card.body.addWidget(self.scenario_status)
+        self.body.addWidget(scenario_card)
+
         note = QLabel(
             t(
                 "预测假设：定期交易按计划入账；非定期收支取近 3 个月平均值；"
@@ -117,18 +155,96 @@ class ForecastPage(Page):
         note.setWordWrap(True)
         self.body.addWidget(note)
         self.body.addStretch(1)
+        self._scenario_on = False
+        self._base_points: list[ForecastPoint] = []
+        self._start_cash = self.service.liquid_balance()
 
     def refresh(self) -> None:
         months = int(self.months_combo.currentData() or 6)
-        points = self.service.cash_flow_forecast(months)
-        start = self.service.liquid_balance()
+        self._base_points = list(self.service.cash_flow_forecast(months))
+        self._start_cash = self.service.liquid_balance()
+        points = self._base_points
+        if self._scenario_on:
+            try:
+                points = self._scenario_points()
+            except ValueError as exc:
+                self._scenario_on = False
+                self.scenario_error.setText(str(exc))
+                self.scenario_error.show()
+                points = self._base_points
+        if not self._scenario_on:
+            self.scenario_status.setText(t("当前显示基准预测"))
+        self._render(points)
+
+    def _scenario_values(self) -> tuple[int, int, int]:
+        values = []
+        for field, label in (
+            (self.extra_income, t("每月额外收入")),
+            (self.extra_expense, t("每月额外支出")),
+            (self.one_time_expense, t("一次性支出")),
+        ):
+            amount = parse_signed_amount(field.text() or "0")
+            if amount < 0:
+                raise ValueError(t("{label}不能为负数", label=label))
+            values.append(amount)
+        return values[0], values[1], values[2]
+
+    def _scenario_points(self) -> list[ForecastPoint]:
+        extra_income, extra_expense, one_time = self._scenario_values()
+        delta = extra_income - extra_expense
+        cumulative = 0
+        points: list[ForecastPoint] = []
+        for index, point in enumerate(self._base_points):
+            extra = one_time if index == 0 else 0
+            cumulative += delta - extra
+            income = point.income + extra_income
+            expense = point.expense + extra_expense + extra
+            points.append(
+                ForecastPoint(
+                    month=point.month,
+                    income=income,
+                    expense=expense,
+                    net=income - expense,
+                    ending_cash=point.ending_cash + cumulative,
+                )
+            )
+        return points
+
+    def _apply_scenario(self) -> None:
+        try:
+            self._scenario_values()
+        except ValueError as exc:
+            self.scenario_error.setText(str(exc))
+            self.scenario_error.show()
+            return
+        self.scenario_error.hide()
+        self._scenario_on = True
+        income, expense, one_time = self._scenario_values()
+        self.scenario_status.setText(
+            t(
+                "情景：每月额外收入 {income}、额外支出 {expense}、一次性支出 {one_time}",
+                income=self.service.format(income),
+                expense=self.service.format(expense),
+                one_time=self.service.format(one_time),
+            )
+        )
+        self.refresh()
+
+    def _clear_scenario(self) -> None:
+        self.extra_income.setText("0.00")
+        self.extra_expense.setText("0.00")
+        self.one_time_expense.setText("0.00")
+        self.scenario_error.hide()
+        self._scenario_on = False
+        self.scenario_status.setText(t("当前显示基准预测"))
+        self.refresh()
+
+    def _render(self, points: list[ForecastPoint]) -> None:
+        start = self._start_cash
         average = round(sum(point.net for point in points) / len(points)) if points else 0
         lowest = min([start] + [point.ending_cash for point in points])
         end = points[-1].ending_cash if points else start
         self.start_card.set_value(self.service.format(start))
-        self.average_card.set_value(self.service.format(average, plus=True))
-        self.low_card.set_value(self.service.format(lowest))
-        self.end_card.set_value(self.service.format(end))
         self.average_card.set_value(
             self.service.format(average, plus=True),
             tone="income" if average >= 0 else "expense",

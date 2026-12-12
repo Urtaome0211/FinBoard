@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core.loans import PayoffPlan
+from ...core.loans import PayoffPlan, PrepaymentResult, prepayment_simulation
 from ...core.models import Debt
 from ...core.money import parse_amount
 from ...core.service import FinanceService
@@ -53,41 +53,83 @@ class DebtScheduleDialog(QDialog):
         root.addLayout(header)
 
         schedule = service.repo.debt_schedule(debt.account_id)
-        total_interest = sum(item.interest for item in schedule)
+        self._schedule = list(schedule)
+        self._summary_values: dict[str, QLabel] = {}
         summary = QHBoxLayout()
         summary.setSpacing(18)
-        for label, value in (
-            (t("期数"), str(len(schedule))),
-            (t("月供"), service.format(schedule[0].payment) if schedule else "—"),
-            (t("总利息"), service.format(total_interest)),
+        for key, label in (
+            ("months", t("期数")),
+            ("payment", t("月供")),
+            ("interest", t("总利息")),
         ):
             column = QVBoxLayout()
             column.setSpacing(2)
             caption = QLabel(label)
             caption.setProperty("role", "muted")
             column.addWidget(caption)
-            value_label = QLabel(value)
+            value_label = QLabel("—")
             value_label.setStyleSheet("font-size: 17px; font-weight: 700;")
             column.addWidget(value_label)
+            self._summary_values[key] = value_label
             summary.addLayout(column)
         summary.addStretch(1)
         root.addLayout(summary)
 
-        table = TableWidget(len(schedule), 6)
-        table.setHorizontalHeaderLabels(
+        self.table = TableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
             [t("期数"), t("日期"), t("月供"), t("本金"), t("利息"), t("剩余本金")]
         )
-        table.verticalHeader().setVisible(False)
-        table.setEditTriggers(TableWidget.EditTrigger.NoEditTriggers)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(TableWidget.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+
+        self._loan_mode = bool(schedule)
+        if self._loan_mode:
+            controls = QHBoxLayout()
+            controls.setSpacing(8)
+            controls.addWidget(form_label(t("提前还款")))
+            self.extra_input = LineEdit("0.00")
+            self.extra_input.setFixedWidth(120)
+            controls.addWidget(self.extra_input)
+            controls.addWidget(form_label(t("在第几期后")))
+            self.after_input = LineEdit("12")
+            self.after_input.setFixedWidth(64)
+            controls.addWidget(self.after_input)
+            simulate_button = ThemedButton(t("模拟"), "soft", "refresh")
+            simulate_button.clicked.connect(self._simulate)
+            controls.addWidget(simulate_button)
+            self.restore_button = ThemedButton(t("恢复原计划"), "ghost")
+            self.restore_button.setEnabled(False)
+            self.restore_button.clicked.connect(self._restore)
+            controls.addWidget(self.restore_button)
+            controls.addStretch(1)
+            root.addLayout(controls)
+            self.sim_error = error_label()
+            root.addWidget(self.sim_error)
+            self.sim_result = QLabel()
+            self.sim_result.setWordWrap(True)
+            self.sim_result.setProperty("role", "muted")
+            root.addWidget(self.sim_result)
+        root.addWidget(self.table, 1)
+        self._render_schedule(schedule)
+        self._add_close(root)
+
+    def _render_schedule(self, schedule) -> None:
+        total_interest = sum(item.interest for item in schedule)
+        self._summary_values["months"].setText(str(len(schedule)))
+        self._summary_values["payment"].setText(
+            self.service.format(schedule[0].payment) if schedule else "—"
+        )
+        self._summary_values["interest"].setText(self.service.format(total_interest))
+        self.table.setRowCount(len(schedule))
         for row, item in enumerate(schedule):
             values = (
                 str(item.number),
                 item.date,
-                service.format(item.payment),
-                service.format(item.principal),
-                service.format(item.interest),
-                service.format(item.balance),
+                self.service.format(item.payment),
+                self.service.format(item.principal),
+                self.service.format(item.interest),
+                self.service.format(item.balance),
             )
             for column, value in enumerate(values):
                 cell = QTableWidgetItem(value)
@@ -96,9 +138,60 @@ class DebtScheduleDialog(QDialog):
                     if column
                     else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
                 )
-                table.setItem(row, column, cell)
-        root.addWidget(table, 1)
-        self._add_close(root)
+                self.table.setItem(row, column, cell)
+
+    def _simulate(self) -> None:
+        show_error(self.sim_error, "")
+        try:
+            extra = parse_amount(self.extra_input.text())
+            if extra <= 0:
+                raise ValueError(t("提前还款金额必须大于 0"))
+            after = int(self.after_input.text().strip() or "0")
+            if after < 0:
+                raise ValueError(t("期数不能为负数"))
+            if after > len(self._schedule):
+                raise ValueError(t("期数不能超过当前还款计划"))
+            result = prepayment_simulation(
+                self.debt.outstanding,
+                self.debt.annual_rate_bp,
+                len(self._schedule),
+                self._schedule[0].date,
+                extra,
+                after_months=after,
+                method=self.debt.payment_method,
+            )
+        except ValueError as exc:
+            show_error(self.sim_error, str(exc))
+            return
+        self._show_result(result)
+        self._render_schedule(result.schedule)
+        self.restore_button.setEnabled(True)
+
+    def _show_result(self, result: PrepaymentResult) -> None:
+        saved_interest = self.service.format(result.saved_interest)
+        if result.new_months == 0:
+            self.sim_result.setText(
+                t("一次性还清，节省利息 {interest}。", interest=saved_interest)
+            )
+        elif result.saved_months > 0:
+            self.sim_result.setText(
+                t(
+                    "提前 {months} 个月还清，节省利息 {interest}；新月供 {payment}。",
+                    months=result.saved_months,
+                    interest=saved_interest,
+                    payment=self.service.format(result.monthly_payment),
+                )
+            )
+        else:
+            self.sim_result.setText(
+                t("还款期数不变，但最后一期金额减少，节省利息 {interest}。", interest=saved_interest)
+            )
+
+    def _restore(self) -> None:
+        show_error(self.sim_error, "")
+        self.sim_result.setText("")
+        self._render_schedule(self._schedule)
+        self.restore_button.setEnabled(False)
 
     def _add_close(self, root: QVBoxLayout) -> None:
         footer = QHBoxLayout()

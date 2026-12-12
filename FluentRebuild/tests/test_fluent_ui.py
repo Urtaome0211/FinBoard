@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QDate, QSettings  # noqa: E402
+from PySide6.QtGui import QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from finboard_fluent.core.database import Database  # noqa: E402
@@ -18,7 +20,11 @@ from finboard_fluent.core.service import FinanceService  # noqa: E402
 from finboard_fluent.i18n import set_language  # noqa: E402
 from finboard_fluent.ui.fluent_controls import DateEdit, LineEdit  # noqa: E402
 from finboard_fluent.ui.dialogs.prompt import TextPromptDialog  # noqa: E402
+from finboard_fluent.ui.dialogs.command_palette import CommandPalette  # noqa: E402
+from finboard_fluent.ui.dialogs.portfolio_targets import PortfolioTargetsDialog  # noqa: E402
 from finboard_fluent.ui.dialogs.investment_trade import TradeDialog  # noqa: E402
+from finboard_fluent.ui.dialogs.metadata_dialog import MetadataDialog  # noqa: E402
+from finboard_fluent.ui.dialogs.debt_schedule_dialog import DebtScheduleDialog  # noqa: E402
 from finboard_fluent.ui.main_window import MainWindow  # noqa: E402
 
 
@@ -155,6 +161,127 @@ class FluentShellTests(unittest.TestCase):
         self.assertEqual(holdings[0].quantity_units, 3_000_000)
         dialog.deleteLater()
         self.app.processEvents()
+
+    def test_command_palette_filters_and_chooses(self) -> None:
+        calls: list[str] = []
+        dialog = CommandPalette(
+            [
+                ("总览", "dashboard", lambda: calls.append("dashboard")),
+                ("设置", "settings", lambda: calls.append("settings")),
+            ]
+        )
+        dialog.search.setText("设置")
+        self.app.processEvents()
+        self.assertEqual(dialog.list.count(), 1)
+        dialog._choose(dialog.list.item(0))
+        self.assertIsNotNone(dialog.chosen)
+        dialog.chosen()
+        self.assertEqual(calls, ["settings"])
+        dialog.deleteLater()
+
+    def test_saved_filters_apply(self) -> None:
+        page = self.window.pages["transactions"]
+        payload = [
+            {
+                "name": "餐饮搜索",
+                "month": None,
+                "kind": "expense",
+                "category_id": None,
+                "account_id": None,
+                "search": "午餐",
+            }
+        ]
+        self.service.set_view_state(
+            page._SAVED_FILTERS_KEY, json.dumps(payload, ensure_ascii=False)
+        )
+        page._load_saved_filters("餐饮搜索")
+        self.assertEqual(page.saved_combo.currentText(), "餐饮搜索")
+        page.saved_combo.setCurrentIndex(0)
+        page.saved_combo.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(page.search.text(), "午餐")
+        self.assertEqual(page.kind_control.value(), "expense")
+
+    def test_forecast_scenario_changes_ending_cash(self) -> None:
+        page = self.window.pages["forecast"]
+        page.refresh()
+        months = len(page._base_points)
+        base = page._base_points[-1].ending_cash
+        page.extra_income.setText("100.00")
+        page._apply_scenario()
+        self.assertTrue(page._scenario_on)
+        scenario = page._scenario_points()
+        self.assertEqual(scenario[-1].ending_cash, base + 10_000 * months)
+        page._clear_scenario()
+        self.assertFalse(page._scenario_on)
+
+    def test_portfolio_targets_dialog_saves_weights(self) -> None:
+        account = self.repo.add_account("证券账户", "investment", 0)
+        self.repo.add_holding(
+            account,
+            "沪深300ETF",
+            quantity_units=1_000_000,
+            cost_price=100_000,
+            price=100_000,
+            asset_class="股票",
+        )
+        dialog = PortfolioTargetsDialog(self.service)
+        self.assertIn("股票", dialog.inputs)
+        dialog.inputs["股票"].setText("100.00")
+        dialog._save()
+        self.assertEqual(self.service.portfolio_targets(), {"股票": 10_000})
+        dialog.deleteLater()
+
+    def test_attachment_drop_and_image_preview(self) -> None:
+        category = self.repo.categories("expense")[0]
+        transaction_id = self.repo.add_transaction(
+            date="2026-11-02",
+            kind="expense",
+            amount=2_500,
+            account_id=self.account,
+            category_id=category.id,
+            payee="午餐",
+        )
+        image = Path(self.tmp.name) / "receipt.png"
+        pixmap = QPixmap(32, 24)
+        pixmap.fill()
+        self.assertTrue(pixmap.save(str(image)))
+        dialog = MetadataDialog(
+            self.service, self.repo.get_transaction(transaction_id)
+        )
+        self.assertEqual(dialog.attachment_list.count(), 0)
+        dialog._attachments_dropped([str(image)])
+        self.assertEqual(dialog.attachment_list.count(), 1)
+        self.assertEqual(dialog.preview_title.text(), "receipt.png")
+        self.assertFalse(dialog.preview_image.pixmap().isNull())
+        self.assertIn("image/png", dialog.preview_meta.text())
+        dialog.deleteLater()
+
+    def test_debt_schedule_prepayment_simulation(self) -> None:
+        loan = self.repo.add_account("房贷", "loan", -100_000)
+        self.repo.save_debt(
+            loan,
+            kind="loan",
+            principal=100_000,
+            annual_rate_bp=490,
+            term_months=12,
+            start_date="2026-01-01",
+        )
+        debt = self.repo.get_debt(loan)
+        self.assertIsNotNone(debt)
+        dialog = DebtScheduleDialog(self.service, debt)
+        self.assertEqual(len(dialog._schedule), 12)
+        self.assertEqual(dialog.table.rowCount(), 12)
+        dialog.extra_input.setText("100.00")
+        dialog.after_input.setText("3")
+        dialog._simulate()
+        self.assertTrue(dialog.restore_button.isEnabled())
+        self.assertTrue(dialog.sim_result.text())
+        self.assertLess(dialog.table.rowCount(), 12)
+        dialog._restore()
+        self.assertEqual(dialog.table.rowCount(), 12)
+        self.assertFalse(dialog.restore_button.isEnabled())
+        dialog.deleteLater()
 
     def test_fluent_text_prompt(self) -> None:
         dialog = TextPromptDialog(

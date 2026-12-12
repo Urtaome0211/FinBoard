@@ -58,6 +58,20 @@ class PayoffPlan:
     rows: tuple[PayoffRow, ...]
 
 
+@dataclass(frozen=True)
+class PrepaymentResult:
+    """Comparison of a loan with and without one lump-sum prepayment."""
+
+    monthly_payment: int
+    baseline_months: int
+    baseline_interest: int
+    new_months: int
+    new_interest: int
+    saved_months: int
+    saved_interest: int
+    schedule: tuple[Installment, ...]
+
+
 def _round(value: Decimal) -> int:
     return int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
@@ -137,6 +151,104 @@ def amortization(
         if balance == 0:
             break
     return rows
+
+
+def prepayment_simulation(
+    principal: int,
+    annual_rate_bp: int,
+    term_months: int,
+    start_date: str,
+    extra_payment: int,
+    *,
+    after_months: int = 0,
+    method: str = "equal_payment",
+) -> PrepaymentResult:
+    """Keep the scheduled payment and apply one extra principal payment.
+
+    ``after_months`` is the number of full installments paid before the lump
+    sum (0 means immediately).  The saved months and interest are measured
+    against the original schedule.
+    """
+    baseline = amortization(
+        principal, annual_rate_bp, term_months, start_date, method
+    )
+    baseline_interest = sum(item.interest for item in baseline)
+    extra_payment = int(extra_payment)
+    if extra_payment < 0:
+        raise ValueError("提前还款金额不能为负数")
+    after_months = int(after_months)
+    if after_months < 0:
+        raise ValueError("提前还款期数不能为负数")
+    if not baseline:
+        raise ValueError("贷款本金必须大于 0")
+    if extra_payment == 0:
+        return PrepaymentResult(
+            monthly_payment=baseline[0].payment,
+            baseline_months=len(baseline),
+            baseline_interest=baseline_interest,
+            new_months=len(baseline),
+            new_interest=baseline_interest,
+            saved_months=0,
+            saved_interest=0,
+            schedule=tuple(baseline),
+        )
+
+    if after_months >= len(baseline):
+        return PrepaymentResult(
+            monthly_payment=baseline[0].payment,
+            baseline_months=len(baseline),
+            baseline_interest=baseline_interest,
+            new_months=len(baseline),
+            new_interest=baseline_interest,
+            saved_months=0,
+            saved_interest=0,
+            schedule=tuple(baseline),
+        )
+    extra_payment = min(extra_payment, int(principal))
+    start = normalize_day(start_date)
+    fixed_payment = baseline[0].payment
+    base_principal = int(principal) // int(term_months)
+    balance = int(principal)
+    rows: list[Installment] = []
+    total_interest = 0
+    for number in range(1, 1201):
+        if number == after_months + 1:
+            balance = max(0, balance - extra_payment)
+            if balance == 0:
+                break
+        interest = _interest(balance, annual_rate_bp)
+        if method == "equal_principal":
+            principal_part = max(1, base_principal)
+        else:
+            principal_part = fixed_payment - interest
+            if principal_part <= 0:
+                principal_part = max(1, balance // max(1, 1201 - number))
+        principal_part = min(balance, max(0, principal_part))
+        payment = principal_part + interest
+        balance -= principal_part
+        total_interest += interest
+        rows.append(
+            Installment(
+                number=number,
+                date=add_months(start, number - 1),
+                payment=payment,
+                principal=principal_part,
+                interest=interest,
+                balance=max(0, balance),
+            )
+        )
+        if balance == 0:
+            break
+    return PrepaymentResult(
+        monthly_payment=rows[0].payment if rows else 0,
+        baseline_months=len(baseline),
+        baseline_interest=baseline_interest,
+        new_months=len(rows),
+        new_interest=total_interest,
+        saved_months=max(0, len(baseline) - len(rows)),
+        saved_interest=max(0, baseline_interest - total_interest),
+        schedule=tuple(rows),
+    )
 
 
 def credit_cycle(

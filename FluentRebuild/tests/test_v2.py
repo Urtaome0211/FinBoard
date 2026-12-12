@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from finboard_fluent.core.database import Database
+from finboard_fluent.core.dates import add_months, today_iso
 from finboard_fluent.core.repository import Repository, next_recurring_date
 
 
@@ -63,7 +64,7 @@ class RecurringTests(V2TestCase):
             amount=100,
             account_id=self.bank,
             category_id=self.expense,
-            start_date="2026-12-01",
+            start_date=add_months(today_iso(), 1),
         )
         with self.assertRaisesRegex(ValueError, "尚未到期"):
             self.repo.post_recurring(rule_id)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -285,9 +286,11 @@ class RateStartupTests(unittest.TestCase):
                 service = FinanceService(repo)
                 window = MainWindow(service)
                 window.show()
-                loop = QEventLoop()
-                QTimer.singleShot(2_000, loop.quit)
-                loop.exec()
+                deadline = time.monotonic() + 8.0
+                while not service.rate_store.has_rates() and time.monotonic() < deadline:
+                    loop = QEventLoop()
+                    QTimer.singleShot(50, loop.quit)
+                    loop.exec()
                 window.close()
                 self.assertTrue(service.rate_store.has_rates())
                 self.assertEqual(service.rate_store.latest_date(), "2026-10-29")

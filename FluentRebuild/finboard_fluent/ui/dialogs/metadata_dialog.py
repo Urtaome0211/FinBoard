@@ -5,8 +5,8 @@ from ..fluent_controls import ComboBox, LineEdit, ListWidget, PushButton, TableW
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -24,6 +24,42 @@ from ...core.money import format_cents, parse_amount
 from ...i18n import t
 from ..widgets import ConfirmDialog, ThemedButton
 from .common import dialog_footer, dialog_header, error_label, root_layout, show_error
+
+
+class AttachmentList(ListWidget):
+    """Attachment list that accepts files dragged from Explorer."""
+
+    files_dropped = Signal(list)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setDragEnabled(False)
+        self.setDropIndicatorShown(True)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        paths = [
+            url.toLocalFile()
+            for url in event.mimeData().urls()
+            if url.isLocalFile() and url.toLocalFile()
+        ]
+        if paths:
+            self.files_dropped.emit(paths)
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
 
 
 class MetadataDialog(QDialog):
@@ -180,44 +216,98 @@ class MetadataDialog(QDialog):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(4, 12, 4, 4)
-        hint = QLabel(t("附件会复制到本机数据目录，删除记录不会自动删除附件。"))
+        layout.setSpacing(9)
+        hint = QLabel(
+            t("附件会复制到本机数据目录；可拖入文件，图片可直接预览，双击打开原文件。")
+        )
         hint.setProperty("role", "muted")
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        self.attachment_list = ListWidget()
+
+        content = QHBoxLayout()
+        content.setSpacing(14)
+
+        left = QVBoxLayout()
+        left.setSpacing(9)
+        self.attachment_list = AttachmentList()
         self.attachment_list.itemDoubleClicked.connect(self._open_attachment)
-        layout.addWidget(self.attachment_list, 1)
+        self.attachment_list.currentItemChanged.connect(
+            lambda current, _previous: self._preview_attachment(current)
+        )
+        self.attachment_list.files_dropped.connect(self._attachments_dropped)
+        left.addWidget(self.attachment_list, 1)
         buttons = QHBoxLayout()
-        add = ThemedButton("添加附件", "soft", "plus")
+        add = ThemedButton(t("添加附件"), "soft", "plus")
         add.clicked.connect(self._add_attachment)
-        remove = ThemedButton("删除附件", "ghost", "trash")
+        remove = ThemedButton(t("删除附件"), "ghost", "trash")
         remove.clicked.connect(self._remove_attachment)
         buttons.addWidget(add)
         buttons.addWidget(remove)
         buttons.addStretch(1)
-        layout.addLayout(buttons)
+        left.addLayout(buttons)
+        content.addLayout(left, 1)
+
+        preview = QVBoxLayout()
+        preview.setSpacing(8)
+        self.preview_image = QLabel()
+        self.preview_image.setObjectName("AttachmentPreview")
+        self.preview_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_image.setMinimumSize(300, 250)
+        self.preview_image.setWordWrap(True)
+        self.preview_image.setText(t("选择附件查看预览"))
+        preview.addWidget(self.preview_image, 1)
+        self.preview_title = QLabel()
+        self.preview_title.setProperty("role", "cardTitle")
+        self.preview_title.setWordWrap(True)
+        preview.addWidget(self.preview_title)
+        self.preview_meta = QLabel()
+        self.preview_meta.setProperty("role", "faint")
+        self.preview_meta.setWordWrap(True)
+        preview.addWidget(self.preview_meta)
+        open_button = ThemedButton(t("打开原文件"), "secondary", "download")
+        open_button.clicked.connect(self._open_selected_attachment)
+        preview.addWidget(open_button, 0, Qt.AlignmentFlag.AlignLeft)
+        content.addLayout(preview, 1)
+
+        layout.addLayout(content, 1)
+        self._attachments = []
         self._reload_attachments()
         return page
 
     def _reload_attachments(self) -> None:
+        self._attachments = self.service.attachments(self.transaction.id)
         self.attachment_list.clear()
-        for attachment in self.service.attachments(self.transaction.id):
+        for attachment in self._attachments:
             item = QListWidgetItem(
                 f"{attachment.filename}  ·  {attachment.size / 1024:.0f} KB"
             )
             item.setData(Qt.ItemDataRole.UserRole, attachment.id)
-            item.setToolTip(t("双击打开"))
+            item.setToolTip(t("双击打开原文件"))
             self.attachment_list.addItem(item)
+        if self._attachments:
+            self.attachment_list.setCurrentRow(0)
+        else:
+            self._preview_attachment(None)
 
     def _add_attachment(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, t("选择附件"))
         if not path:
             return
-        try:
-            self.service.add_attachment(self.transaction.id, path)
-        except (OSError, ValueError) as exc:
-            show_error(self.error, str(exc))
-            return
+        self._attachments_dropped([path])
+
+    def _attachments_dropped(self, paths: list[str]) -> None:
+        errors: list[str] = []
+        added = 0
+        for path in paths:
+            try:
+                self.service.add_attachment(self.transaction.id, path)
+                added += 1
+            except (OSError, ValueError) as exc:
+                errors.append(f"{Path(path).name}: {exc}")
+        if errors:
+            show_error(self.error, "\n".join(errors))
+        elif added:
+            show_error(self.error, "")
         self._reload_attachments()
 
     def _remove_attachment(self) -> None:
@@ -232,13 +322,61 @@ class MetadataDialog(QDialog):
         self.service.delete_attachment(attachment_id)
         self._reload_attachments()
 
-    def _open_attachment(self, item: QListWidgetItem) -> None:
-        attachment = next(
-            (a for a in self.service.attachments(self.transaction.id) if a.id == item.data(Qt.ItemDataRole.UserRole)),
+    def _attachment_for(self, item: QListWidgetItem | None):
+        if item is None:
+            return None
+        attachment_id = item.data(Qt.ItemDataRole.UserRole)
+        return next(
+            (a for a in self._attachments if a.id == attachment_id),
             None,
         )
+
+    def _preview_attachment(self, item: QListWidgetItem | None) -> None:
+        attachment = self._attachment_for(item)
+        if attachment is None:
+            self.preview_image.setPixmap(QPixmap())
+            self.preview_image.setText(t("选择附件查看预览"))
+            self.preview_title.setText("")
+            self.preview_meta.setText("")
+            return
+        self.preview_title.setText(attachment.filename)
+        self.preview_meta.setText(
+            t(
+                "{size} KB · {mime}",
+                size=f"{attachment.size / 1024:.0f}",
+                mime=attachment.mime_type or t("未知类型"),
+            )
+        )
+        path = self.service.attachment_file(attachment)
+        pixmap = QPixmap(str(path))
+        suffix = Path(attachment.filename).suffix.lower()
+        is_image = attachment.mime_type.startswith("image/") or suffix in {
+            ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"
+        }
+        if is_image and not pixmap.isNull():
+            self.preview_image.setText("")
+            self.preview_image.setPixmap(
+                pixmap.scaled(
+                    QSize(360, 300),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            self.preview_image.setPixmap(QPixmap())
+            self.preview_image.setText(
+                t("此文件类型不支持内嵌预览，双击或点下方按钮打开。")
+            )
+
+    def _open_selected_attachment(self) -> None:
+        self._open_attachment(self.attachment_list.currentItem())
+
+    def _open_attachment(self, item: QListWidgetItem | None) -> None:
+        attachment = self._attachment_for(item)
         if attachment:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.service.attachment_file(attachment))))
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(self.service.attachment_file(attachment)))
+            )
 
     # -------------------------------------------------------------------- save
     def _save(self) -> None:
